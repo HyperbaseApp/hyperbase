@@ -60,6 +60,15 @@ use crate::{
     Db,
 };
 
+/// `HashMap` iterates in a different order for every instance. Building a query
+/// from that order yields a new query text, and thus a new prepared statement,
+/// for nearly every write.
+fn sorted_columns(data: &HashMap<String, ColumnValue>) -> Vec<(&str, &ColumnValue)> {
+    let mut columns: Vec<_> = data.iter().map(|(col, val)| (col.as_str(), val)).collect();
+    columns.sort_unstable_by_key(|(col, _)| *col);
+    columns
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct RecordDao {
     table_name: String,
@@ -476,6 +485,9 @@ impl RecordDao {
                     }
                 }
 
+                // Keep the query text stable so its prepared statement is reused
+                columns.sort_unstable();
+
                 let scylladb_data = Self::scylladb_select(
                     db,
                     &table_name,
@@ -733,6 +745,9 @@ impl RecordDao {
                         columns.push(column);
                     }
                 }
+
+                // Keep the query text stable so its prepared statement is reused
+                columns.sort_unstable();
 
                 let (scylladb_data_many, total) = Self::scylladb_select_many(
                     db,
@@ -1122,6 +1137,7 @@ impl RecordDao {
             &[],
         )
         .await?;
+        db.clear_statement_cache();
         Ok(())
     }
 
@@ -1147,6 +1163,7 @@ impl RecordDao {
             &[],
         )
         .await?;
+        db.clear_statement_cache();
         Ok(())
     }
 
@@ -1160,6 +1177,7 @@ impl RecordDao {
             &[],
         )
         .await?;
+        db.clear_statement_cache();
         Ok(())
     }
 
@@ -1173,6 +1191,7 @@ impl RecordDao {
             &[],
         )
         .await?;
+        db.clear_statement_cache();
         Ok(())
     }
 
@@ -1236,8 +1255,8 @@ impl RecordDao {
         );
         let mut columns = Vec::with_capacity(data.len());
         let mut values = Vec::with_capacity(data.len());
-        for (col, val) in &data {
-            columns.push(col.as_str());
+        for (col, val) in sorted_columns(&data) {
+            columns.push(col);
             values.push(val.to_scylladb_model()?);
         }
         db.execute(&scylla_record::insert(&self.table_name, &columns), &values)
@@ -1330,9 +1349,9 @@ impl RecordDao {
     async fn scylladb_update(&self, db: &ScyllaDb) -> Result<()> {
         let mut columns = Vec::with_capacity(self.data.len());
         let mut values = Vec::with_capacity(self.data.len());
-        for (col, val) in &self.data {
+        for (col, val) in sorted_columns(&self.data) {
             if col != "_id" && col != "_updated_at" {
-                columns.push(col.as_str());
+                columns.push(col);
                 values.push(val.to_scylladb_model()?);
             }
         }
@@ -2730,5 +2749,35 @@ impl RecordPagination {
 
     pub fn limit(&self) -> &Option<i32> {
         &self.limit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ahash::{HashMap, HashMapExt, HashSet};
+    use hb_db_scylladb::query::record as scylla_record;
+
+    use super::sorted_columns;
+    use crate::value::ColumnValue;
+
+    #[test]
+    fn insert_query_text_is_stable_and_values_stay_paired() {
+        let mut queries = HashSet::default();
+        for _ in 0..200 {
+            let mut data = HashMap::new();
+            for i in 0..12 {
+                data.insert(format!("field_{i}"), ColumnValue::BigInteger(Some(i)));
+            }
+            let sorted = sorted_columns(&data);
+            for (col, val) in &sorted {
+                let ColumnValue::BigInteger(Some(i)) = val else {
+                    panic!("unexpected value kind")
+                };
+                assert_eq!(*col, format!("field_{i}"));
+            }
+            let columns = sorted.iter().map(|(col, _)| *col).collect();
+            queries.insert(scylla_record::insert("records_test", &columns));
+        }
+        assert_eq!(queries.len(), 1);
     }
 }
