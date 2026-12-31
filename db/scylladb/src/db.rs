@@ -1,16 +1,22 @@
 use scylla::{
+    prepared_statement::PreparedStatement,
     serialize::row::SerializeRow,
     transport::{errors::QueryError, iterator::RowIterator},
-    Bytes, CachingSession, QueryResult, SessionBuilder,
+    Bytes, CachingSession, QueryResult, Session, SessionBuilder,
 };
 
-use crate::query::{
-    admin, admin_password_reset, bucket, bucket_rule, collection, collection_rule, file, keyspace,
-    log, project, registration, token,
+use crate::{
+    query::{
+        admin, admin_password_reset, bucket, bucket_rule, collection, collection_rule, file,
+        keyspace, log, project, registration, token,
+    },
+    statement_cache::StatementCache,
 };
 
 pub struct ScyllaDb {
+    // Only used to run the fixed set of statements in `init`
     cached_session: CachingSession,
+    statement_cache: StatementCache<PreparedStatement>,
 }
 
 impl ScyllaDb {
@@ -47,7 +53,29 @@ impl ScyllaDb {
         )
         .await;
 
-        Self { cached_session }
+        Self {
+            cached_session,
+            statement_cache: StatementCache::new(*cache_size),
+        }
+    }
+
+    fn session(&self) -> &Session {
+        self.cached_session.get_session()
+    }
+
+    async fn prepare(&self, query: &str) -> Result<PreparedStatement, QueryError> {
+        if let Some(statement) = self.statement_cache.get(query) {
+            return Ok(statement);
+        }
+        let statement = self.session().prepare(query).await?;
+        self.statement_cache.insert(query, statement.clone());
+        Ok(statement)
+    }
+
+    /// Must be called after a table is altered or dropped, because prepared
+    /// statements keep the column types from when they were prepared.
+    pub fn clear_statement_cache(&self) {
+        self.statement_cache.clear();
     }
 
     pub async fn session_query(
@@ -55,7 +83,7 @@ impl ScyllaDb {
         query: &str,
         values: impl SerializeRow,
     ) -> Result<QueryResult, QueryError> {
-        self.cached_session.get_session().query(query, values).await
+        self.session().query(query, values).await
     }
 
     pub async fn execute(
@@ -63,7 +91,8 @@ impl ScyllaDb {
         query: &str,
         values: impl SerializeRow,
     ) -> Result<QueryResult, QueryError> {
-        self.cached_session.execute(query, values).await
+        let statement = self.prepare(query).await?;
+        self.session().execute(&statement, values).await
     }
 
     pub async fn execute_iter(
@@ -71,7 +100,8 @@ impl ScyllaDb {
         query: &str,
         values: impl SerializeRow,
     ) -> Result<RowIterator, QueryError> {
-        self.cached_session.execute_iter(query, values).await
+        let statement = self.prepare(query).await?;
+        self.session().execute_iter(statement, values).await
     }
 
     pub async fn execute_paged(
@@ -80,8 +110,9 @@ impl ScyllaDb {
         values: impl SerializeRow,
         paging_state: Option<Bytes>,
     ) -> Result<QueryResult, QueryError> {
-        self.cached_session
-            .execute_paged(query, values, paging_state)
+        let statement = self.prepare(query).await?;
+        self.session()
+            .execute_paged(&statement, values, paging_state)
             .await
     }
 
