@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use ahash::{HashMap, HashMapExt, HashSet};
 use anyhow::Result;
 use broadcaster::WebSocketBroadcaster;
 use connection::{Connection, WebSocketConnection};
@@ -8,12 +7,14 @@ use context::ApiWebSocketCtx;
 use handler::WebSocketHandler;
 use hb_dao::{collection_rule::CollectionPermission, token::TokenDao};
 use message::{Message, Target};
+use registry::ConnectionRegistry;
 use session::UserSession;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod connection;
+mod registry;
 
 pub mod broadcaster;
 pub mod context;
@@ -29,9 +30,7 @@ pub type AdminId = Uuid;
 pub struct ApiWebSocketServer {
     ctx: ApiWebSocketCtx,
 
-    sessions: HashMap<ConnectionId, mpsc::UnboundedSender<Message>>,
-    user_sessions: HashMap<ConnectionId, UserSession>,
-    subscribers: HashMap<Target, HashSet<ConnectionId>>,
+    registry: ConnectionRegistry,
 
     connection_rx: mpsc::UnboundedReceiver<Connection>,
     broadcast_rx: mpsc::UnboundedReceiver<Message>,
@@ -62,9 +61,7 @@ impl ApiWebSocketServer {
             Self {
                 ctx,
 
-                sessions: HashMap::new(),
-                user_sessions: HashMap::new(),
-                subscribers: HashMap::new(),
+                registry: ConnectionRegistry::new(),
 
                 connection_rx,
                 broadcast_rx,
@@ -94,13 +91,13 @@ impl ApiWebSocketServer {
                                     target,
                                     connection_id,
                                     connection_tx,
-                                } => self.insert_connection(
+                                } => self.registry.insert(
                                     user_session,
                                     target,
                                     connection_id,
                                     connection_tx,
                                 ),
-                                Connection::Disconnect(connection_id) => self.disconnect(connection_id),
+                                Connection::Disconnect(connection_id) => self.registry.remove(&connection_id),
                             }
                         } else {
                             break;
@@ -120,34 +117,10 @@ impl ApiWebSocketServer {
         })())
     }
 
-    fn insert_connection(
-        &mut self,
-        user_session: UserSession,
-        target: Target,
-        connection_id: ConnectionId,
-        connection_tx: mpsc::UnboundedSender<Message>,
-    ) {
-        self.sessions.insert(connection_id, connection_tx);
-        self.user_sessions.insert(connection_id, user_session);
-        self.subscribers
-            .entry(target)
-            .or_default()
-            .insert(connection_id);
-    }
-
-    fn disconnect(&mut self, connection_id: ConnectionId) {
-        if self.sessions.remove(&connection_id).is_some() {
-            for (_, connection_ids) in &mut self.subscribers {
-                connection_ids.remove(&connection_id);
-                break;
-            }
-        }
-    }
-
     async fn broadcast(&self, message: Message) -> Result<()> {
-        if let Some(connection_ids) = self.subscribers.get(&message.target) {
+        if let Some(connection_ids) = self.registry.subscribers(&message.target) {
             for connection_id in connection_ids {
-                if let Some(user_session) = self.user_sessions.get(connection_id) {
+                if let Some(user_session) = self.registry.user_session(connection_id) {
                     if let UserSession::Token(token_id, user_id) = user_session {
                         if message.created_by.is_none() {
                             continue;
@@ -174,7 +147,7 @@ impl ApiWebSocketServer {
                         }
                     }
 
-                    if let Some(connection_tx) = self.sessions.get(connection_id) {
+                    if let Some(connection_tx) = self.registry.session(connection_id) {
                         let _ = connection_tx.send(message.clone());
                     }
                 }
